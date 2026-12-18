@@ -6,9 +6,10 @@ usage() {
 }
 # Without an argument: checks, then the Wazuh agent and the Coroot node agent, then the agent (README,
 # "Providers"; WARD_PROVIDERS=0 in .env leaves the two to another installation).
-# --verify-only checks the images and prints the agent's. --preflight runs every check before
-# anything is started or stopped. --stop stops the agent, not the providers, and --report has it
-# write an inventory report in DIRECTORY without uploading it, as the pilot does (docs/vm-pilot.md).
+# --verify-only checks the images, verifies the signature of the agent's and prints that image: no
+# other step asks for the signature. --preflight runs every check before anything is started or
+# stopped. --stop stops the agent, not the providers, and --report has it write an inventory report
+# in DIRECTORY without uploading it, as the pilot does (docs/vm-pilot.md).
 # Both check the images, and the storage file when there is one, and give Compose the files every
 # other step is given: no argument of the caller's reaches Compose, so no file or setting is added
 # after the checks.
@@ -134,20 +135,35 @@ EOF
   fi
 fi
 
-# The agent's digest must also carry the signature of this repository's release workflow.
-if ! command -v cosign >/dev/null 2>&1; then
-  echo 'Install cosign: the image signature is verified before the image is pulled.' >&2
-  exit 1
-fi
-# An image built elsewhere, such as by an organisation's own pipeline, names its signer here.
-cosign verify \
-  --certificate-identity-regexp "${WARD_AGENT_IMAGE_IDENTITY:-^https://github\.com/Wardscan/ward-agent-go/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+-]*\$}" \
-  --certificate-oidc-issuer "${WARD_AGENT_IMAGE_ISSUER:-https://token.actions.githubusercontent.com}" \
-  "$agent" >/dev/null
+# The agent's image carries the signature of this repository's release workflow, and --verify-only
+# asks for it. No other step does: the digest fixes what runs, and a start trusts the image as it
+# trusts what names that digest, compose.image.yaml beside this script or .env.
+# The host's cosign verifies where there is one. Where there is none, cosign's own image does: the
+# release the workflow signs with, named by digest as every image here is. It runs once, without a
+# capability, a mount of the host or a registry login.
+cosign_image=ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d
+verify() {
+  if command -v cosign >/dev/null 2>&1; then
+    cosign verify "$@" >/dev/null && return
+    echo "The host's cosign did not verify the signature of $agent." >&2
+    echo 'A release is signed with cosign 3, and its signature is kept where an older cosign does not look: if this host'"'"'s is older, update it, or remove it and cosign'"'"'s own image verifies.' >&2
+  else
+    echo "cosign is not installed on this host: its own image verifies the agent image's signature." >&2
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges "$cosign_image" verify "$@" >/dev/null && return
+    echo "cosign's image did not verify the signature of $agent." >&2
+    echo 'It asks the registry and Sigstore from a container, without a login: for an image in a registry that wants one, install cosign on this host.' >&2
+  fi
+  return 1
+}
 
 case "$mode" in
   # The pilot can use the verified reference directly, including for native binary extraction.
   verify-only)
+    # An image built elsewhere, such as by an organisation's own pipeline, names its signer here.
+    verify \
+      --certificate-identity-regexp "${WARD_AGENT_IMAGE_IDENTITY:-^https://github\.com/Wardscan/ward-agent-go/\.github/workflows/release\.yml@refs/tags/v[0-9][0-9A-Za-z.+-]*\$}" \
+      --certificate-oidc-issuer "${WARD_AGENT_IMAGE_ISSUER:-https://token.actions.githubusercontent.com}" \
+      "$agent"
     printf '%s\n' "$agent"
     exit 0 ;;
   stop)

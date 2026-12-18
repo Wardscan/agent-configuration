@@ -1,7 +1,7 @@
 # Image-only counterpart of compose.yaml: the agent and the two providers it reads from, the Wazuh
 # agent and the Coroot node agent. Supply .env, which can be the file Ward's agent download gives
-# (README, "The .env Ward generates"); start it with scripts/start-image.sh, which refuses a tag and
-# verifies the agent image's signature first.
+# (README, "The .env Ward generates"); start it with scripts/start-image.sh, which refuses a tag;
+# its --verify-only verifies the agent image's signature.
 #
 # The agent's image, for its four services: the one .env names by digest, or else the release this
 # file was last written for, v0.1.7. A release writes its own digest here (README, "Build and

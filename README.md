@@ -1,8 +1,9 @@
 # Ward agent: deployment files
 
 The files that start the Ward agent on a Linux host with Docker, together with the two agents it
-reads from: the Wazuh agent and the Coroot node agent. Every image is named by digest, and the Ward
-agent's image is checked for its release signature before anything is pulled or started.
+reads from: the Wazuh agent and the Coroot node agent. Every image is named by digest, or nothing is
+pulled or started. The Ward agent's image carries its release's signature, which
+`sh scripts/start-image.sh --verify-only` verifies.
 
 Only the deployment files are here. They are copies of the files in the agent's own repository, and
 their comments point at its README and `docs/`, which are not in this repository. What a host needs
@@ -12,11 +13,11 @@ from those is on this page.
 
 - Docker Engine with the Compose plugin. The script uses `docker compose config --environment` and
   `docker compose up --wait`.
-- `cosign`, which verifies the agent image's signature, and `git`.
+- `git`.
 - On a host with AppArmor, `apparmor_parser`. The script loads a profile for the agent, with `sudo`
   unless it runs as root.
-- A way out to Ward and its Keycloak, to the Wazuh manager and to Coroot, and to Docker Hub, ghcr.io
-  and Sigstore for the images and the signature.
+- A way out to Ward and its Keycloak, to the Wazuh manager and to Coroot, and to Docker Hub and
+  ghcr.io for the images.
 
 ## Start
 
@@ -41,7 +42,7 @@ sh scripts/start-image.sh --preflight
 sh scripts/start-image.sh
 ```
 
-`--preflight` verifies and pulls the images, loads the AppArmor profile and runs every check. It
+`--preflight` pulls the images, loads the AppArmor profile and runs every check. It
 leaves nothing running and stops nothing. Without an argument the script does the same, starts the
 Wazuh agent and the Coroot node agent, waits until the Wazuh agent holds a key, and starts the agent.
 
@@ -76,6 +77,7 @@ out of anyone else's reach.
 | `docker compose -f compose.image.yaml ps` | Shows the services and their health |
 | `docker logs wazuh-agent` | Says why the Wazuh agent did not enrol |
 | `sh scripts/start-image.sh --stop` | Stops the agent and leaves the two providers running |
+| `sh scripts/start-image.sh --verify-only` | Verifies the release signature of the agent's image and prints that image |
 | `sh scripts/start-image.sh --report DIRECTORY` | Writes an inventory report in that directory and uploads nothing. Make the directory first, for the agent's user: `sudo install -d -o 61000 -g 61000 -m 700 reports` |
 | `git pull`, then `sh scripts/start-image.sh` | Moves to the files and the agent image of a later release |
 
@@ -90,8 +92,11 @@ out of anyone else's reach.
 | `wazuh-agent` | Wazuh's own image. Root in its container, on the host's network, with `/var/log` and `/etc` read-only and the Docker daemon's socket, with `SYS_PTRACE` and without an AppArmor profile. Active responses are on: the manager can run them in this container |
 | `coroot-node-agent` | Coroot's own image, with what its eBPF programs ask for: privileged, in the host's PID and network namespaces, with the kernel's tracing, debug and cgroup file systems and the daemon's socket. It listens on `127.0.0.1:10300` only |
 
-The script verifies a signature for the agent's image alone. The images of the proxy and of the two
-providers are pinned by digest.
+Every image is pinned by digest, and a start asks for no signature. `--verify-only` verifies one for
+the agent's image alone, against the agent's release workflow: run it first when `.env` names
+another image for the agent with `WARD_AGENT_IMAGE`. It uses the host's `cosign`, 3 or later, and on
+a host without one it runs cosign's own image once. It needs a way out to Sigstore, and to ghcr.io
+for that image.
 
 ## Licences
 
