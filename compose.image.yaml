@@ -1,0 +1,349 @@
+# Image-only counterpart of compose.yaml: the agent and the two providers it reads from, the Wazuh
+# agent and the Coroot node agent. Supply .env, which can be the file Ward's agent download gives
+# (README, "The .env Ward generates"); start it with scripts/start-image.sh, which refuses a tag and
+# verifies the agent image's signature first.
+#
+# The agent's image, for its four services: the one .env names by digest, or else the release this
+# file was last written for, v0.1.7. A release writes its own digest here (README, "Build and
+# check").
+x-agent-image: &agent-image ${WARD_AGENT_IMAGE:-docker.io/cmitatakis/ward-agent-go@sha256:766a78b71403d4c4640a9525043ff9c43d6fde458437d593b61dc450b8584f40}
+services:
+  # The agent's only configured way to Docker. It passes on the reads the agent makes and
+  # refuses every other request, so the socket the agent holds cannot start, change or enter a
+  # container. It has the daemon's socket and no network, and listens on a Unix socket in a
+  # volume that only the agent mounts: with host networking, a TCP port would be open to every
+  # process on the host.
+  # The daemon's own socket stays a file in the host's file system, which the agent's container
+  # sees. It is root's, and the agent is not root, so it cannot connect there (README, "Not root
+  # in the container"); socket-check below lets nothing start beside a socket that says otherwise.
+  docker-proxy:
+    image: docker.io/wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    restart: unless-stopped
+    # Root, without a single capability, in the agent's group. Root owns the daemon's socket on
+    # every host, whatever number the docker group has there. The proxy's own socket belongs to
+    # root and that group with mode 0660, which is how the agent, not root, connects to it.
+    # The image holds the proxy and its health check and nothing else, no shell.
+    user: "0:61000"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    command:
+      # GET and HEAD only: a method without a rule is refused. Each rule is a regular expression
+      # the proxy anchors at both ends and matches against the path. These are the reads of the
+      # agent's own client (README, Docker API), its export of an image for Syft among them.
+      - '-allowHEAD=(/v1\.[0-9]+)?/_ping'
+      - '-allowGET=(/v1\.[0-9]+)?/(_ping|containers/json|containers/[A-Za-z0-9][A-Za-z0-9_.-]*/json|images/[A-Za-z0-9][A-Za-z0-9_.:@-]*(/[A-Za-z0-9][A-Za-z0-9_.:@-]*)*/(json|get))'
+      - '-proxysocketendpoint=/run/ward-docker/docker.sock'
+      - '-proxysocketendpointfilemode=0660'
+      # A restarted daemon makes a new socket, which this container only sees after its own restart.
+      - '-watchdoginterval=60'
+      - '-stoponwatchdog'
+      - '-allowhealthcheck'
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    volumes:
+      # The daemon the agent reads: /var/run/docker.sock, or the socket WARD_DOCKER_SOCKET names
+      # on the host (.env). DOCKER_HOST does not choose it: the agent's is set below. Read-only
+      # keeps the socket's owner and mode out of the proxy's reach; connections, and so every API
+      # call, pass through a read-only mount all the same. create_host_path asks Docker not to
+      # make a directory where a mistyped path points.
+      - type: bind
+        source: ${WARD_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - ward-docker-proxy:/run/ward-docker
+  # Check the selected daemon and its socket before starting the agent.
+  # Is it the daemon this installation read before? Until the proxy, DOCKER_HOST in .env chose the
+  # daemon. A service gets that value from its env_file, whatever the shell exports, so this
+  # service is given the file, as the agent is, and nothing overrides the value here. It has no
+  # network and runs only the shell lines below.
+  # The mounted path must be a Unix socket. If the agent's user can write to it, that user
+  # could connect there as well, past the proxy.
+  # The check runs as that user with no capability, so the kernel answers for it: the socket's
+  # mode, its group and any ACL all count.
+  # A failed check blocks the agent and the state handover. scripts/start-image.sh runs it
+  # before it stops the old writer; with compose.yaml, `docker compose run --rm --no-deps
+  # socket-check` does the same before `up`.
+  socket-check:
+    image: *agent-image
+    restart: "no"
+    user: "61000:61000"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    env_file: .env
+    environment:
+      WARD_DOCKER_SOCKET: ${WARD_DOCKER_SOCKET:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$WARD_DOCKER_SOCKET" ] && [ "$${DOCKER_HOST:-unix:///var/run/docker.sock}" != unix:///var/run/docker.sock ]; then
+          echo "DOCKER_HOST is $$DOCKER_HOST, and the agent no longer reads Docker there: it reads the proxy's socket." >&2
+          echo "Set WARD_DOCKER_SOCKET in .env to that daemon's socket, as a path on this host." >&2
+          exit 1
+        fi
+        if [ ! -S /var/run/docker.sock ]; then
+          echo "The selected Docker daemon path is not a Unix socket. Check WARD_DOCKER_SOCKET on the host." >&2
+          exit 1
+        fi
+        if [ -w /var/run/docker.sock ]; then
+          echo "User 61000, group 61000 or everyone may write to the Docker daemon's socket, so the agent could reach the daemon past the proxy." >&2
+          echo "Close the socket to them: it is to be root's, with nothing for that user, that group or others." >&2
+          exit 1
+        fi
+    volumes:
+      - type: bind
+        source: ${WARD_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+  # Hands the state volume to the agent's user before the agent starts. A volume an earlier
+  # release wrote belongs to root, and the agent, no longer root, could read it and not write
+  # it. Root here has that volume and nothing else: no network, no mount of the host, and two
+  # capabilities, one to change owners and one to walk directories that are the agent's already,
+  # after a hand-over that was cut short.
+  # It changes owners once. chown takes the directory itself last, so a directory that is the
+  # agent's says the hand-over is complete, and from then on root changes nothing in a tree the
+  # agent writes: it would give the agent whatever file of the host that tree had a hard link to.
+  # It waits for socket-check: where that fails the agent does not start, and the volume stays
+  # as the earlier release left it, which going back to that release needs.
+  state-owner:
+    image: *agent-image
+    restart: "no"
+    depends_on:
+      socket-check:
+        condition: service_completed_successfully
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    entrypoint: ["/bin/sh", "-c", '[ "$$(stat -c %u:%g /var/lib/ward-agent-go)" = 61000:61000 ] || exec chown -hR 61000:61000 /var/lib/ward-agent-go']
+    volumes:
+      - ward-agent-go-state:/var/lib/ward-agent-go
+  # Syft, apart from the agent. It parses what each image contains, images nobody on this host
+  # vetted among them, so it has no network, no capability, no socket, no mount of the host and no
+  # setting or credential of the agent's. It shares one volume with the agent, the spool, where the
+  # agent leaves each image as an archive and takes the SBOM back (README, "SBOM worker"). Its
+  # user and group, 61001, own nothing else.
+  sbom-worker:
+    image: *agent-image
+    restart: unless-stopped
+    user: "61001:61001"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Measured for the systemd unit: enough for Syft on any image whose SBOM the agent accepts.
+    mem_limit: 2g
+    command: ["--sbom-worker", "/var/spool/ward-agent-go"]
+    environment:
+      # .env's value, which the agent waits for as well.
+      WARD_SYFT_TIMEOUT: ${WARD_SYFT_TIMEOUT:-10m}
+      # .env's value, Syft's own setting: one worker unless set.
+      SYFT_PARALLELISM: ${SYFT_PARALLELISM:-1}
+      TMPDIR: /var/cache/ward-agent-go-sbom
+    volumes:
+      - ward-sbom-spool:/var/spool/ward-agent-go
+      # Syft's temporary files, about as large as the image: on disk, not in memory.
+      - ward-sbom-scratch:/var/cache/ward-agent-go-sbom
+  ward-sync:
+    image: *agent-image
+    restart: unless-stopped
+    depends_on:
+      docker-proxy:
+        condition: service_healthy
+      socket-check:
+        condition: service_completed_successfully
+      state-owner:
+        condition: service_completed_successfully
+      sbom-worker:
+        condition: service_started
+    # Not root: the image's own user, who is nobody on the host. What root owns there, the
+    # daemon's socket and every root-owned file a host process has on a writable mount, is then
+    # not the agent's (README, "Not root in the container").
+    user: "61000:61000"
+    # The host's name, unless .env gives another: on the host's network Docker names a container
+    # after the host when it is given no name, as it named the earlier ward-sync. Ward's assets
+    # carry that name (docs/migration.md), so WARD_CONTAINER_HOSTNAME keeps one the host has lost.
+    hostname: ${WARD_CONTAINER_HOSTNAME:-}
+    network_mode: host
+    pid: host
+    # .env is for settings. Keep each credential in a file only root can read, named by
+    # CLIENT_SECRET_FILE and the other *_FILE variables (.env.example): `docker inspect` shows the
+    # environment. The host is mounted at /host below, so such a file needs no mount of its own.
+    env_file: .env
+    environment:
+      WARD_HOST_ROOT: /host
+      WARD_STATE_DIR: /var/lib/ward-agent-go
+      WARD_SYSTEMD: ${WARD_SYSTEMD:-0}
+      # For WARD_SYSTEMD=1: systemctl of a user who is not root asks the host's system bus, where
+      # it may read and nothing else, and not systemd's private socket, which is root's.
+      DBUS_SYSTEM_BUS_ADDRESS: unix:path=/host/run/dbus/system_bus_socket
+      DOCKER_HOST: unix:///run/ward-docker/docker.sock
+      WARD_SBOM_SPOOL: /var/spool/ward-agent-go
+      # In the worker's words: Compose gives both services the value the shell exports, or else
+      # .env's, which env_file alone would not. The agent waits WARD_SYFT_TIMEOUT for each SBOM.
+      WARD_SYFT_TIMEOUT: ${WARD_SYFT_TIMEOUT:-10m}
+      SYFT_PARALLELISM: ${SYFT_PARALLELISM:-1}
+    # The same ceiling as the systemd unit. Syft runs in the SBOM worker for Docker images, and here
+    # only for the images of a Kubernetes cluster, which it pulls from their registries.
+    mem_limit: 2g
+    # Healthy while the last successful inventory cycle is within three sync intervals; the first
+    # cycle (with Syft scans) may take long, so failures in the first hour do not count.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ward-agent-go", "--status"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 1h
+    # The two capabilities of the systemd unit, and none of Docker's defaults. For a user who is
+    # not root this is a ceiling: the binary's file capabilities take them from it when the agent
+    # starts, and the agent hands them on to ss and the package tools, never to Syft.
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_PTRACE
+      - DAC_READ_SEARCH
+    # The capabilities are for reading /proc. The seccomp profile refuses the system calls they
+    # would otherwise unlock (ptrace, process_vm_writev, open_by_handle_at and the like), and the
+    # AppArmor profile refuses tracing. Load the AppArmor profile before the first start, as
+    # scripts/start-image.sh does; Docker ignores the option on a host without AppArmor.
+    # Docker reads the seccomp file when it creates the container, which is why
+    # scripts/start-image.sh recreates this one.
+    # no_new_privs would keep the kernel from granting the file capabilities, so it is off here,
+    # also where the daemon turns it on for every container. The agent sets it for itself and
+    # its commands as soon as it has started, and does not go on when it cannot.
+    security_opt:
+      - apparmor=ward-agent-go
+      - seccomp=deploy/seccomp/ward-agent-go.json
+      - no-new-privileges:false
+    volumes:
+      - /:/host:ro
+      - ward-docker-proxy:/run/ward-docker:ro
+      - /run/systemd:/run/systemd:ro
+      - ward-agent-go-state:/var/lib/ward-agent-go
+      - ward-sbom-spool:/var/spool/ward-agent-go
+  # The two providers the agent reads from, in the same project: scripts/start-image.sh starts them
+  # before the agent's first cycle, unless .env says WARD_PROVIDERS=0 for a host that already runs
+  # them, from the earlier ward-agent stack or as packages. Neither is held to the agent's limits:
+  # each is another project's agent, with the access that project asks for (README, "Providers").
+  #
+  # The Wazuh agent, as its image starts it, with the configuration and the enrolment script in
+  # deploy/wazuh-agent beside this file: keep the checkout whole. It is root in its container, on
+  # the host's network, and holds the daemon's socket for its Docker listener; the manager can run
+  # its active responses there. The agent reads its Wazuh ID from the container of this name, so
+  # the name is fixed: Docker refuses a second container of that name, which keeps a Wazuh agent
+  # of the earlier stack from running beside this one.
+  wazuh-agent:
+    image: ${WARD_WAZUH_AGENT_IMAGE:-docker.io/wazuh/wazuh-agent:4.14.5@sha256:86e7949c5b9b5ede43b025bad4e05042174f320fa13ce937b6531314faaa44f2}
+    container_name: wazuh-agent
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      WAZUH_MANAGER_SERVER: ${WAZUH_MANAGER_IP:-}
+      WAZUH_MANAGER_PORT: ${WAZUH_MANAGER_PORT:-1514}
+      # Enrolment through the manager's API (deploy/wazuh-agent/enroll.sh). Without a password the
+      # agent enrols itself with the manager on port 1515.
+      WAZUH_API_USER: ${WAZUH_API_USER:-wazuh-wui}
+      WAZUH_API_PASSWORD: ${WAZUH_API_PASSWORD:-}
+      WAZUH_API_PASSWORD_FILE: ${WAZUH_API_PASSWORD_FILE:-}
+      WAZUH_API_PORT: ${WAZUH_API_PORT:-55000}
+      WAZUH_API_CA_FILE: ${WAZUH_API_CA_FILE:-}
+      WAZUH_ALLOW_INSECURE_TLS: ${WAZUH_ALLOW_INSECURE_TLS:-0}
+    # Healthy once the agent holds a key, which is when the Go agent can read its ID.
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/ossec/etc/client.keys"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - apparmor=unconfined
+    volumes:
+      # Two files of the checkout. Where one is missing Docker is not to make a directory of it.
+      - type: bind
+        source: ./deploy/wazuh-agent/ossec.conf
+        target: /wazuh-config-mount/etc/ossec.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./deploy/wazuh-agent/enroll.sh
+        target: /entrypoint-scripts/enroll.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      # What it watches of the host: the logs, and /etc for file integrity. A CA or a password file
+      # for the enrolment is read under /host-etc as well.
+      - /var/log:/var/log:ro
+      - /etc:/host-etc:ro
+      # The whole daemon, as for the proxy: read-only keeps the socket's owner and mode as they
+      # are and still takes every Docker API call.
+      - type: bind
+        source: ${WARD_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      # The enrolment: the key and with it the agent's ID.
+      - wazuh-agent-etc:/var/ossec/etc
+  # The Coroot node agent, with what its eBPF programs ask for: privileged, in the host's PID and
+  # network namespaces, with the kernel's tracing and cgroup file systems and the daemon's socket.
+  # It sends to the Coroot the agent reads, COROOT_BASE_URL, with that project's API key, and
+  # listens on loopback only.
+  coroot-node-agent:
+    image: ${WARD_COROOT_NODE_AGENT_IMAGE:-ghcr.io/coroot/coroot-node-agent:1.38.1@sha256:a1488ca3e541703fe4b4cdefeff2dae992cc9f45affd18f9f41e5b12a8016cae}
+    container_name: coroot-node-agent
+    restart: unless-stopped
+    privileged: true
+    pid: host
+    network_mode: host
+    environment:
+      COLLECTOR_ENDPOINT: ${COROOT_BASE_URL:-}
+      API_KEY: ${COROOT_API_KEY:-}
+      LISTEN: 127.0.0.1:10300
+    volumes:
+      - /sys/kernel/tracing:/sys/kernel/tracing
+      - /sys/kernel/debug:/sys/kernel/debug
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      - type: bind
+        source: ${WARD_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      # What it could not send yet.
+      - coroot-node-agent-data:/tmp/coroot-node-agent
+volumes:
+  ward-agent-go-state:
+  ward-docker-proxy:
+  ward-sbom-spool:
+  ward-sbom-scratch:
+  wazuh-agent-etc:
+  coroot-node-agent-data:
