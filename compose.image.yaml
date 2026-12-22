@@ -4,9 +4,9 @@
 # its --verify-only verifies the agent image's signature.
 #
 # The agent's image, for its four services: the one .env names by digest, or else the release this
-# file was last written for, v0.1.7. A release writes its own digest here (README, "Build and
+# file was last written for, v0.1.9. A release writes its own digest here (README, "Build and
 # check").
-x-agent-image: &agent-image ${WARD_AGENT_IMAGE:-docker.io/cmitatakis/ward-agent-go@sha256:766a78b71403d4c4640a9525043ff9c43d6fde458437d593b61dc450b8584f40}
+x-agent-image: &agent-image ${WARD_AGENT_IMAGE:-docker.io/cmitatakis/ward-agent-go@sha256:e55ec81f32ff9c7e82dba0e6cc0c73f0af396431babf37646b493b3e06980793}
 services:
   # The agent's only configured way to Docker. It passes on the reads the agent makes and
   # refuses every other request, so the socket the agent holds cannot start, change or enter a

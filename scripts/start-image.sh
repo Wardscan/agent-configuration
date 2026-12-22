@@ -157,6 +157,22 @@ verify() {
   return 1
 }
 
+# Stops the agent: the recurring container, and beside it any container `docker compose run` made
+# of the service, which Compose's stop passes over and its ps lists only with -a. Such a one is a
+# cycle run by hand, or the first cycle of a start by an earlier release of this script, left
+# running when its terminal closed. It holds the lock on the agent's state: an agent started beside
+# it ends at once with "another agent is using this state directory", and Docker starts it again to
+# the same end.
+stop_agent() {
+  compose stop ward-sync
+  left=$(compose ps -a -q --status running ward-sync)
+  if [ -n "$left" ]; then
+    echo 'A ward-sync container that `docker compose run` made is still running: stopping it as well.' >&2
+    # One ID to a word.
+    docker stop $left >/dev/null
+  fi
+}
+
 case "$mode" in
   # The pilot can use the verified reference directly, including for native binary extraction.
   verify-only)
@@ -168,7 +184,7 @@ case "$mode" in
     printf '%s\n' "$agent"
     exit 0 ;;
   stop)
-    compose stop ward-sync
+    stop_agent
     exit ;;
   report)
     compose run --rm -e WARD_DRY_RUN=1 -v "$reports:/reports" ward-sync -inventory-report /reports/inventory.json
@@ -321,7 +337,7 @@ if [ "$providers" = 1 ]; then
     exit 1
   fi
 fi
-compose stop ward-sync
+stop_agent
 # The agent with its dependencies: the proxy, socket-check once more, and state-owner now that
 # nothing else writes the state. Docker reads the seccomp profile when it creates a container, and
 # Compose does not see that the file changed: without --force-recreate the stopped container would
