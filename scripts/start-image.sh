@@ -5,7 +5,8 @@ usage() {
   exit 2
 }
 # Without an argument: checks, then the Wazuh agent and the Coroot node agent, then the agent (README,
-# "Providers"; WARD_PROVIDERS=0 in .env leaves the two to another installation).
+# "Providers"; WARD_PROVIDERS=0 in .env leaves the two to another installation). The agent is left
+# to its first cycle: the script says where that cycle shows and does not wait for it.
 # --verify-only checks the images, verifies the signature of the agent's and prints that image: no
 # other step asks for the signature. --preflight runs every check before anything is started or
 # stopped. --stop stops the agent, not the providers, and --report has it write an inventory report
@@ -297,12 +298,13 @@ compose run --rm --no-deps socket-check
 # read-only where the other's is not, so each writes through its own mount as it will: the agent
 # leaves a file in the spool as it leaves an archive, and the worker reads and removes that file and
 # writes in its scratch directory. Otherwise the upgrade stops here, with the old writer still
-# running.
+# running. Compose gives each check the operator's terminal, where rm asks before it removes a file
+# its user may not write, as the agent's file is for the worker: every rm here is told not to ask.
 if ! compose run --rm --no-deps --entrypoint /bin/sh ward-sync -c 's=/var/spool/ward-agent-go && test "$(stat -c %u:%g:%a $s)" = 61000:61001:2770 && rm -f $s/.ward-start-check && (umask 027 && : >$s/.ward-start-check)'; then
   echo 'The agent cannot write in the SBOM spool: bind it writable, owned by 61000:61001 with mode 2770 (README, "SBOM worker").' >&2
   exit 1
 fi
-if ! compose run --rm --no-deps --entrypoint /bin/sh sbom-worker -c 's=/var/spool/ward-agent-go c=/var/cache/ward-agent-go-sbom && test "$(stat -c %u:%g:%a $s)" = 61000:61001:2770 && test "$(stat -c %u:%g:%a $c)" = 61001:61001:700 && test "$(stat -c %u:%g:%a $s/.ward-start-check)" = 61000:61001:640 && cat $s/.ward-start-check && rm $s/.ward-start-check && : >$c/.ward-start-check && rm $c/.ward-start-check'; then
+if ! compose run --rm --no-deps --entrypoint /bin/sh sbom-worker -c 's=/var/spool/ward-agent-go c=/var/cache/ward-agent-go-sbom && test "$(stat -c %u:%g:%a $s)" = 61000:61001:2770 && test "$(stat -c %u:%g:%a $c)" = 61001:61001:700 && test "$(stat -c %u:%g:%a $s/.ward-start-check)" = 61000:61001:640 && cat $s/.ward-start-check && rm -f $s/.ward-start-check && : >$c/.ward-start-check && rm -f $c/.ward-start-check'; then
   echo 'The SBOM spool must be owned by 61000:61001 with mode 2770, and the scratch directory by 61001:61001 with mode 0700, both bound writable for the worker (README, "SBOM worker").' >&2
   exit 1
 fi
@@ -320,10 +322,21 @@ if [ "$providers" = 1 ]; then
   fi
 fi
 compose stop ward-sync
-# With its dependencies: the proxy, socket-check once more, and state-owner now that nothing
-# else writes the state.
-compose run --rm ward-sync --once
-# Docker reads the seccomp profile when it creates a container, and Compose does not see that the
-# file changed: without --force-recreate the stopped container would start again under the rules
-# it was made with. The state volume is named, so it stays.
+# The agent with its dependencies: the proxy, socket-check once more, and state-owner now that
+# nothing else writes the state. Docker reads the seccomp profile when it creates a container, and
+# Compose does not see that the file changed: without --force-recreate the stopped container would
+# start again under the rules it was made with. The state volume is named, so it stays.
 compose up -d --force-recreate ward-sync
+# The first cycle is the agent's, and the script does not wait for it: it makes an SBOM of every
+# image, which takes minutes on a host with many, and the agent repeats a cycle that fails, where a
+# cycle run here would end the start over what the next one mends. The operator is told where that
+# cycle shows, with the files Compose was given here.
+files='-f compose.image.yaml'
+if [ -n "$storage" ]; then
+  files="$files -f $storage"
+fi
+echo 'The agent is started. Its first cycle is under way, and takes minutes on a host with many images:'
+echo "  docker compose $files logs -f ward-sync"
+echo '    follows it;'
+echo "  docker compose $files exec ward-sync /usr/local/bin/ward-agent-go --status"
+echo '    says how the last cycle went, once one has ended.'
