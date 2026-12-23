@@ -6,9 +6,14 @@
 # The manager hands back the key of an agent that already has this name, so a host that is
 # installed again keeps its agent ID, which Ward's assets carry.
 #
-# Without an API password nothing is done here, and the agent enrols itself with the manager's
+# Without an API password the manager is asked nothing here, and the agent enrols itself with its
 # enrolment service on port 1515, which is Wazuh's own way. With one, that way is closed: an API
 # that fails leaves the agent without a key, and the container unhealthy, rather than enrolled anew.
+#
+# WAZUH_AGENT_GROUP names the groups the manager is to hold the agent in, which the earlier stack was
+# given and never read. Through the API the agent is made a member of each; on port 1515 the agent
+# names them when it enrols. A group that the manager lacks leaves the agent without a key on either
+# way, rather than enrolled outside the group that was meant.
 #
 # The password and the token reach curl on standard input, never as arguments: every user of the
 # host can read the arguments of a running process. Nothing the manager answers is printed, because
@@ -16,7 +21,16 @@
 set -u
 
 keys=/var/ossec/etc/client.keys
+conf=/var/ossec/etc/ossec.conf
 say() { echo "wazuh enrolment: $*"; }
+
+# The agent's own enrolment with the manager on port 1515, as its configuration has it. The image
+# wrote the configuration afresh for this start, so what is changed here is changed on every start.
+own_enrolment() { sed -n '/<enrollment>/,/<\/enrollment>/p' "$conf" 2>/dev/null; }
+own_enrolment_off() {
+  sed -i '/<enrollment>/,/<\/enrollment>/ s|<enabled>yes</enabled>|<enabled>no</enabled>|' "$conf" 2>/dev/null
+  own_enrolment | grep -q '<enabled>no</enabled>'
+}
 
 manager=${WAZUH_MANAGER_SERVER:-}
 if [[ -z "$manager" ]]; then
@@ -28,17 +42,42 @@ if [[ -s "$keys" ]]; then
   exit 0
 fi
 
+# The groups: one name, or several with commas between them, of the characters the manager accepts
+# in a group's name. "default" alone asks for nothing: an agent that is asked into no group the
+# manager puts there itself, and Ward's agent download names it for every host. A new agent
+# that is asked into other groups is in those alone, unless default is named with them.
+groups=${WAZUH_AGENT_GROUP:-}
+if [[ "$groups" == default ]]; then
+  groups=
+fi
+case ",$groups," in
+  ,,) ;;
+  *[!A-Za-z0-9._,-]* | *,,* | *,.,* | *,..,*)
+    own_enrolment_off
+    say "WAZUH_AGENT_GROUP is not the name of a group of the manager, or several with commas between them (letters, digits, '.', '_' and '-')"
+    exit 1 ;;
+esac
+
 # An API password, in the environment or in a file, asks for enrolment through the API.
 if [[ -z "${WAZUH_API_PASSWORD:-}" && -z "${WAZUH_API_PASSWORD_FILE:-}" ]]; then
-  say 'no API password: the agent enrols itself with the manager on port 1515'
+  if [[ -z "$groups" ]]; then
+    say 'no API password: the agent enrols itself with the manager on port 1515'
+    exit 0
+  fi
+  # The agent names its groups to the manager from its configuration.
+  sed -i '/<enrollment>/,/<\/enrollment>/ s|<enabled>yes</enabled>|&<groups>'"$groups"'</groups>|' "$conf" 2>/dev/null
+  if ! own_enrolment | grep -qF "<groups>$groups</groups>"; then
+    own_enrolment_off
+    say "WAZUH_AGENT_GROUP could not be written in $conf: keep its <enrollment> block as deploy/wazuh-agent/ossec.conf has it"
+    exit 1
+  fi
+  say "no API password: the agent enrols itself with the manager on port 1515, in $groups"
   exit 0
 fi
 # From here the key comes from the API or not at all. Where the API fails, the agent's own enrolment
 # on port 1515 would give a host that was enrolled before another agent ID, and Ward's assets carry
-# the ID. The image wrote the configuration afresh for this start, so this is done on every start.
-conf=/var/ossec/etc/ossec.conf
-sed -i '/<enrollment>/,/<\/enrollment>/ s|<enabled>yes</enabled>|<enabled>no</enabled>|' "$conf" 2>/dev/null
-if ! sed -n '/<enrollment>/,/<\/enrollment>/p' "$conf" 2>/dev/null | grep -q '<enabled>no</enabled>'; then
+# the ID.
+if ! own_enrolment_off; then
   say "the agent's own enrolment could not be turned off in $conf: keep its <enrollment> block as deploy/wazuh-agent/ossec.conf has it"
   exit 1
 fi
@@ -160,6 +199,47 @@ if ! [[ $line =~ ^[0-9]+\ [^[:space:]]+\ [^[:space:]]+\ [^[:space:]]+$ ]]; then
   say 'the manager'"'"'s key is not a line of client.keys'
   exit 1
 fi
+id=${line%% *}
+
+# The agent is made a member of each group named, whether the manager enrolled it just now or held
+# it before, and keeps the groups the manager already has it in. That it is in a group already the
+# manager lists as a failed item, with the code 1751, in an answer that succeeds, and nothing is
+# left to do then. A group it lacks, and a user who may not assign one, it refuses with a status
+# that fails curl, which then says of the manager's certificate what misleads: the refusal is read
+# here instead, for its code. Where a group is not given, the key is not written: the next start
+# finds the agent by its name and asks again.
+if [[ -n "$groups" ]]; then
+  none_failed='"total_failed_items"[[:space:]]*:[[:space:]]*0[^0-9]'
+  held='"code"[[:space:]]*:[[:space:]]*1751[^0-9]'
+  lacking='"error"[[:space:]]*:[[:space:]]*1710[^0-9]'
+  denied='"error"[[:space:]]*:[[:space:]]*4000[^0-9]'
+  IFS=, read -r -a names <<< "$groups"
+  for group in "${names[@]}"; do
+    # A manager that made the agent a moment ago may not have it yet where it keeps the groups, and
+    # answers with an error of its database, the code 2003. Asked again shortly after, it gives the
+    # group: an answer that names none of the outcomes above is asked for again, four times at most.
+    for try in 1 2 3 4 5; do
+      answer=$(api PUT "/agents/$id/group/$group" "$bearer" --no-fail) || answer=
+      if [[ -z $answer || $answer =~ $none_failed || $answer =~ $held || $answer =~ $lacking || $answer =~ $denied ]]; then
+        break
+      fi
+      if ((try < 5)); then
+        sleep 2
+      fi
+    done
+    if [[ $answer =~ $none_failed || $answer =~ $held ]]; then
+      continue
+    fi
+    if [[ $answer =~ $lacking ]]; then
+      say "the manager has no group $group: make the group there, or take it out of WAZUH_AGENT_GROUP"
+    elif [[ $answer =~ $denied ]]; then
+      say "WAZUH_API_USER is not allowed to put agent $name in the group $group"
+    else
+      say "the manager did not put agent $name in the group $group"
+    fi
+    exit 1
+  done
+fi
 umask 027
 if ! printf '%s\n' "$line" > "$keys"; then
   say "cannot write $keys"
@@ -167,4 +247,4 @@ if ! printf '%s\n' "$line" > "$keys"; then
 fi
 chown root:wazuh "$keys" 2>/dev/null
 chmod 640 "$keys" 2>/dev/null
-say "enrolled as $name with agent ID ${line%% *}"
+say "enrolled as $name with agent ID $id${groups:+, in $groups}"

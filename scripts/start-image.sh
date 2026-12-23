@@ -4,9 +4,10 @@ usage() {
   echo 'Usage: sh scripts/start-image.sh [--verify-only | --preflight | --stop | --report DIRECTORY]' >&2
   exit 2
 }
-# Without an argument: checks, then the Wazuh agent and the Coroot node agent, then the agent (README,
-# "Providers"; WARD_PROVIDERS=0 in .env leaves the two to another installation). The agent is left
-# to its first cycle: the script says where that cycle shows and does not wait for it.
+# Without an argument: checks, then the Wazuh agent, the Coroot node agent and Suricata, then the
+# agent (README, "Providers"; in .env, WARD_PROVIDERS=0 leaves the three to another installation
+# and WARD_SURICATA=0 leaves Suricata out). The agent is left to its first cycle: the script says
+# where that cycle shows and does not wait for it.
 # --verify-only checks the images, verifies the signature of the agent's and prints that image: no
 # other step asks for the signature. --preflight runs every check before anything is started or
 # stopped. --stop stops the agent, not the providers, and --report has it write an inventory report
@@ -70,30 +71,31 @@ services() {
 }
 
 # Nothing is installed, pulled or started unless every image is the reviewed one. Each must be named
-# by digest, because a tag can be moved to another image. The release's four are read by service from
-# compose.image.yaml alone, as Compose resolves them when it pulls: all four are written there, and
-# .env may name another for the agent, ward-sync's, with WARD_AGENT_IMAGE, or for a provider, for a
-# manager that needs another Wazuh version. Each of those is held to the same.
+# by digest, because a tag can be moved to another image. The release's five are read by service from
+# compose.image.yaml alone, as Compose resolves them when it pulls: all five are written there, and
+# .env may name another for the agent, ward-sync's, with WARD_AGENT_IMAGE, or for a provider or
+# Suricata, as for a manager that needs another Wazuh version. Each of those is held to the same.
 rendered=$(docker compose -f compose.image.yaml config)
 release=$(printf '%s\n' "$rendered" | services)
-proxy= agent= wazuh= coroot=
+proxy= agent= wazuh= coroot= suricata=
 while read -r kind service reference; do
   case "$kind $service" in
     'image docker-proxy') proxy=$reference ;;
     'image ward-sync') agent=$reference ;;
     'image wazuh-agent') wazuh=$reference ;;
     'image coroot-node-agent') coroot=$reference ;;
+    'image suricata') suricata=$reference ;;
   esac
 done <<EOF
 $release
 EOF
-for image in "$proxy" "$agent" "$wazuh" "$coroot"; do
+for image in "$proxy" "$agent" "$wazuh" "$coroot" "$suricata"; do
   digest=${image##*@sha256:}
   case "$image" in *@sha256:*) ;; *) digest= ;; esac
   case "$digest" in *[!0-9a-f]*) digest= ;; esac
   if [ "${#digest}" -ne 64 ]; then
     echo "$image is not named by digest (name@sha256:...)." >&2
-    echo 'WARD_AGENT_IMAGE, where .env sets it, must name the image as the release notes give it, and WARD_WAZUH_AGENT_IMAGE or WARD_COROOT_NODE_AGENT_IMAGE a provider image by digest.' >&2
+    echo 'WARD_AGENT_IMAGE, where .env sets it, must name the image as the release notes give it, and WARD_WAZUH_AGENT_IMAGE, WARD_COROOT_NODE_AGENT_IMAGE or WARD_SURICATA_IMAGE the image of a provider or of Suricata by digest.' >&2
     exit 1
   fi
 done
@@ -103,8 +105,9 @@ if [ "$agent" = "$proxy" ]; then
 fi
 
 # The storage file binds directories, and changes nothing else that is checked here: every service
-# runs the image compose.image.yaml gives it, the proxy's, a provider's or the agent's, and the
-# agent and the worker bind one spool from the host, the worker its scratch directory as well.
+# runs the image compose.image.yaml gives it, the proxy's, a provider's, Suricata's or the agent's,
+# and the agent and the worker bind one spool from the host, the worker its scratch directory as
+# well.
 if [ -n "$storage" ]; then
   rendered=$(compose config)
   merged=$(printf '%s\n' "$rendered" | services)
@@ -115,6 +118,7 @@ if [ -n "$storage" ]; then
         docker-proxy) want=$proxy ;;
         wazuh-agent) want=$wazuh ;;
         coroot-node-agent) want=$coroot ;;
+        suricata) want=$suricata ;;
         *) want=$agent ;;
       esac
       if [ "$target" != "$want" ]; then
@@ -197,12 +201,14 @@ esac
 # the image, further down: whether this is the daemon the installation read before, and whether
 # its mounted path is a socket that refuses the agent's user (the socket-check service).
 settings=$(compose config --environment)
-socket= providers= manager= version= api= tls=
+socket= providers= sensor= manager= version= api= tls= group=
 while IFS= read -r setting; do
   case "$setting" in
     WARD_DOCKER_SOCKET=*) socket=${setting#WARD_DOCKER_SOCKET=} ;;
     WARD_PROVIDERS=*) providers=${setting#WARD_PROVIDERS=} ;;
+    WARD_SURICATA=*) sensor=${setting#WARD_SURICATA=} ;;
     WAZUH_MANAGER_IP=*) manager=${setting#WAZUH_MANAGER_IP=} ;;
+    WAZUH_AGENT_GROUP=*) group=${setting#WAZUH_AGENT_GROUP=} ;;
     WAZUH_VERSION=*) version=${setting#WAZUH_VERSION=} ;;
     # Whether there is an API password, not what it is, and whether .env says how to send it.
     WAZUH_API_PASSWORD=?* | WAZUH_API_PASSWORD_FILE=?*) api=1 ;;
@@ -220,7 +226,34 @@ case "$providers" in
     echo "WARD_PROVIDERS is $providers: set it to 0 to leave the Wazuh agent and the Coroot node agent to another installation, or leave it out." >&2
     exit 1 ;;
 esac
-# The Wazuh agent is given two files of this checkout, which a copy of the Compose file alone lacks.
+# Suricata starts with the two unless .env says WARD_SURICATA=0, for a host that is to have none.
+# Its alerts leave the host through the Wazuh agent started here, so a host that keeps its own
+# providers keeps its own Suricata as well: WARD_PROVIDERS=0 leaves all three.
+case "$sensor" in
+  '' | 1) sensor=$providers ;;
+  0) ;;
+  *)
+    echo "WARD_SURICATA is $sensor: set it to 0 to leave Suricata out, or leave it out." >&2
+    exit 1 ;;
+esac
+# The services that start beside the agent, a space between two.
+beside=
+if [ "$providers" = 1 ]; then
+  beside='wazuh-agent coroot-node-agent'
+fi
+if [ "$sensor" = 1 ]; then
+  beside="$beside suricata"
+fi
+# Suricata is given two files of this checkout, which a copy of the Compose file alone lacks.
+if [ "$sensor" = 1 ]; then
+  for file in deploy/suricata/suricata.yaml deploy/suricata/start.sh; do
+    if [ ! -f "$file" ]; then
+      echo "$file is missing: Suricata's configuration and the script that starts it come with the checkout. WARD_SURICATA=0 in .env leaves Suricata out." >&2
+      exit 1
+    fi
+  done
+fi
+# The Wazuh agent is given two as well.
 if [ "$providers" = 1 ]; then
   for file in deploy/wazuh-agent/ossec.conf deploy/wazuh-agent/enroll.sh; do
     if [ ! -f "$file" ]; then
@@ -243,6 +276,14 @@ if [ "$providers" = 1 ]; then
     echo '  WAZUH_ALLOW_INSECURE_TLS=1       to send it to a manager whose certificate is not verified, as the earlier stack did.' >&2
     exit 1
   fi
+  # The enrolment asks the manager for the groups .env names, and enrols no agent where the value
+  # is not names. Whether the manager has such a group only the manager says.
+  case ",$group," in
+    ,,) ;;
+    *[!A-Za-z0-9._,-]* | *,,* | *,.,* | *,..,*)
+      echo "WAZUH_AGENT_GROUP is $group in .env: it names a group of the manager, or several with commas between them, in letters, digits, '.', '_' and '-'." >&2
+      exit 1 ;;
+  esac
   # That download also names the Wazuh version of its manager, which refuses an agent newer than
   # itself. The image is named by digest, so the version does not choose it: where the two differ,
   # .env names the image of that version. An image named without a tag is the operator's choice.
@@ -291,11 +332,12 @@ case "$security" in
     ;;
 esac
 
-if [ "$providers" = 1 ]; then
+if [ "$sensor" = 1 ]; then
   compose pull
 else
-  # Without the providers their images are not needed, nor the registries they come from.
-  compose pull docker-proxy socket-check state-owner sbom-worker ward-sync
+  # Without Suricata, or without the providers, their images are not needed, nor the registries
+  # they come from. One service to a word.
+  compose pull docker-proxy socket-check state-owner sbom-worker ward-sync $beside
 fi
 # Until the old writer has stopped, nothing of the new deployment writes beside it. These checks
 # run, each without its dependencies: with them state-owner would run now and hand the state
@@ -329,11 +371,14 @@ if [ "$mode" = preflight ]; then
 fi
 # The providers first, and the old writer is still running: the agent's first cycle needs the Wazuh
 # agent's ID, so Compose waits until that agent holds a key (its health check). A provider that does
-# not start, or a Wazuh agent the manager does not enrol, leaves the old writer as it was.
+# not start, or a Wazuh agent the manager does not enrol, leaves the old writer as it was. Suricata
+# starts with them and is waited for only until it runs: the agent reads nothing of it, and its
+# rules take minutes to fetch and load.
 if [ "$providers" = 1 ]; then
-  if ! compose up -d --wait wazuh-agent coroot-node-agent; then
-    echo 'The Wazuh agent or the Coroot node agent did not start, or the manager did not enrol the Wazuh agent: `docker logs wazuh-agent` says why.' >&2
-    echo 'A container of the same name from the earlier ward-agent stack is removed first; or set WARD_PROVIDERS=0 in .env to keep that stack'"'"'s providers.' >&2
+  # One service to a word.
+  if ! compose up -d --wait $beside; then
+    echo "One of these did not start, or the manager did not enrol the Wazuh agent: $beside. \`docker logs\` with its name says why." >&2
+    echo 'A container of the same name from the earlier ward-agent stack is removed first, its suricata-logrotate along with its suricata; or set WARD_PROVIDERS=0 in .env to keep that stack'"'"'s providers and its Suricata.' >&2
     exit 1
   fi
 fi

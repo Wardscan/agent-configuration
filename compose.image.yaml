@@ -1,7 +1,8 @@
-# Image-only counterpart of compose.yaml: the agent and the two providers it reads from, the Wazuh
-# agent and the Coroot node agent. Supply .env, which can be the file Ward's agent download gives
-# (README, "The .env Ward generates"); start it with scripts/start-image.sh, which refuses a tag;
-# its --verify-only verifies the agent image's signature.
+# Image-only counterpart of compose.yaml: the agent, the two providers it reads from, the Wazuh
+# agent and the Coroot node agent, and Suricata, whose alerts that Wazuh agent sends to its
+# manager. Supply .env, which can be the file Ward's agent download gives (README, "The .env Ward
+# generates"); start it with scripts/start-image.sh, which refuses a tag; its --verify-only
+# verifies the agent image's signature.
 #
 # The agent's image, for its four services: the one .env names by digest, or else the release this
 # file was last written for, v0.1.9. A release writes its own digest here (README, "Build and
@@ -274,6 +275,8 @@ services:
       WAZUH_API_PORT: ${WAZUH_API_PORT:-55000}
       WAZUH_API_CA_FILE: ${WAZUH_API_CA_FILE:-}
       WAZUH_ALLOW_INSECURE_TLS: ${WAZUH_ALLOW_INSECURE_TLS:-0}
+      # The groups the manager is to hold the agent in, which the enrolment asks for on either way.
+      WAZUH_AGENT_GROUP: ${WAZUH_AGENT_GROUP:-}
     # Healthy once the agent holds a key, which is when the Go agent can read its ID.
     healthcheck:
       test: ["CMD-SHELL", "test -s /var/ossec/etc/client.keys"]
@@ -313,6 +316,8 @@ services:
           create_host_path: false
       # The enrolment: the key and with it the agent's ID.
       - wazuh-agent-etc:/var/ossec/etc
+      # What Suricata below writes: its configuration names two files of it.
+      - suricata-logs:/opt/suricata-logs:ro
   # The Coroot node agent, with what its eBPF programs ask for: privileged, in the host's PID and
   # network namespaces, with the kernel's tracing and cgroup file systems and the daemon's socket.
   # It sends to the Coroot the agent reads, COROOT_BASE_URL, with that project's API key, and
@@ -340,6 +345,51 @@ services:
           create_host_path: false
       # What it could not send yet.
       - coroot-node-agent-data:/tmp/coroot-node-agent
+  # Suricata, which the agent does not read: it watches the host's network, and the Wazuh agent
+  # above sends its alerts to the manager. scripts/start-image.sh starts it with the two providers,
+  # unless .env says WARD_SURICATA=0. It runs as the earlier stack ran it, on the host's network
+  # with the capabilities to capture there, but from its project's image, where that stack built
+  # one on each host. deploy/suricata beside this file holds its configuration and the script that
+  # starts it, which names the interface, fetches the rules and keeps the logs to a size: keep the
+  # checkout whole. The name is that stack's, so its Suricata cannot run beside this one.
+  suricata:
+    image: ${WARD_SURICATA_IMAGE:-docker.io/jasonish/suricata:8.0.9@sha256:95cdabc09d8b52c0c783e421793e9434568b7bafba3b8cf9e192e00593f39cdf}
+    container_name: suricata
+    restart: unless-stopped
+    network_mode: host
+    # To capture on the interface and to give its threads their priority. Docker's own defaults
+    # stay: the image's entry point hands the volumes to the suricata user with them, and Suricata
+    # then runs as that user.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    entrypoint: ["/bin/bash", "/etc/ward-suricata/start.sh"]
+    environment:
+      # As Ward's agent download names them. An interface this host does not have gives way to
+      # the one of its default route (deploy/suricata/start.sh).
+      SURICATA_INTERFACE: ${SURICATA_INTERFACE:-}
+      HOME_NET: ${HOME_NET:-}
+      LOGROTATE_KEEP_DAYS: ${LOGROTATE_KEEP_DAYS:-}
+      LOGROTATE_MAX_SIZE: ${LOGROTATE_MAX_SIZE:-}
+      LOGROTATE_INTERVAL: ${LOGROTATE_INTERVAL:-}
+    volumes:
+      # Two files of the checkout, as for the Wazuh agent.
+      - type: bind
+        source: ./deploy/suricata/suricata.yaml
+        target: /etc/ward-suricata/suricata.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./deploy/suricata/start.sh
+        target: /etc/ward-suricata/start.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      # eve.json and fast.log, which the Wazuh agent reads, and the rules as they were last fetched.
+      - suricata-logs:/var/log/suricata
+      - suricata-data:/var/lib/suricata
 volumes:
   ward-agent-go-state:
   ward-docker-proxy:
@@ -347,3 +397,5 @@ volumes:
   ward-sbom-scratch:
   wazuh-agent-etc:
   coroot-node-agent-data:
+  suricata-logs:
+  suricata-data:

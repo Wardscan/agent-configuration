@@ -1,0 +1,136 @@
+%YAML 1.1
+---
+# Suricata's configuration in the Compose files: the one of the earlier ward-agent stack, but for
+# three things. eve.json holds alerts and anomalies and no longer every flow, DNS, HTTP and TLS
+# record: the Wazuh agent sends each line of it to the manager. The capture settings are for
+# whichever interface start.sh names, where that stack's were for eth0. And the command socket is
+# on: through it start.sh has Suricata load the rules again after an update.
+
+vars:
+  address-groups:
+    # start.sh puts HOME_NET of .env in place of this one, when .env names one.
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+    EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: 21
+    GENEVE_PORTS: 6081
+    VXLAN_PORTS: 4789
+    TEREDO_PORTS: 3544
+
+default-log-dir: /var/log/suricata/
+
+# The counters that stats.log below holds. Suricata 8 warns at each start where this is left out.
+stats:
+  enabled: yes
+  interval: 8
+
+outputs:
+  # What the Wazuh agent reads (deploy/wazuh-agent/ossec.conf), with fast.log below.
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: true
+      types:
+        - alert:
+            tagged-packets: yes
+            metadata: yes
+        - anomaly:
+            enabled: yes
+  - fast:
+      enabled: yes
+      filename: fast.log
+      append: yes
+  # The engine's counters, the packets the kernel dropped among them. Nothing reads it but an operator.
+  - stats:
+      enabled: yes
+      filename: stats.log
+      append: yes
+
+af-packet:
+  # "default" is every interface without an entry of its own, so the one start.sh names.
+  - interface: default
+    cluster-id: 99
+    cluster-type: cluster_flow
+    defrag: yes
+    use-mmap: yes
+    tpacket-v3: yes
+
+unix-command:
+  enabled: yes
+
+app-layer:
+  protocols:
+    tls:
+      enabled: yes
+    dcerpc:
+      enabled: yes
+    ftp:
+      enabled: yes
+    ssh:
+      enabled: yes
+    smtp:
+      enabled: yes
+    dns:
+      enabled: yes
+    http:
+      enabled: yes
+    smb:
+      enabled: yes
+    nfs:
+      enabled: yes
+    ntp:
+      enabled: yes
+    dhcp:
+      enabled: yes
+    krb5:
+      enabled: yes
+    snmp:
+      enabled: yes
+    ike:
+      enabled: yes
+    mqtt:
+      enabled: yes
+    rdp:
+      enabled: yes
+    http2:
+      enabled: yes
+    # Off in that stack too, where they were left out. Named here, suricata-update leaves their
+    # rules out, which Suricata otherwise refuses one by one at each start and each reload.
+    modbus:
+      enabled: no
+    dnp3:
+      enabled: no
+
+# Where suricata-update writes the rules it fetched, in the suricata-data volume.
+default-rule-path: /var/lib/suricata/rules
+rule-files:
+  - suricata.rules
+
+max-pending-packets: 1024
+
+stream:
+  memcap: 256mb
+  reassembly:
+    memcap: 512mb
+    depth: 1mb
